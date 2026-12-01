@@ -1222,8 +1222,9 @@ carried in via `systemd.packages` or `environment.etc` and then cannot be typech
 or referenced by other options. The unit in §9.2 is the specification of what the module must
 generate — useful as documentation and for non-NixOS hosts, but not the deliverable.
 
-**There is no flake, deliberately.** `nix/module.nix` is a plain NixOS module and
-`nix/package.nix` is a plain `callPackage` function, so a target system consumes them as files:
+**Consumed as files, built with the consumer's nixpkgs.** `nix/module.nix` is a plain NixOS
+module and `nix/package.nix` is a plain `callPackage` function, so a target system consumes them as
+files:
 
 ```nix
 imports = [ "${monitoring-platform}/nix/module.nix" ];
@@ -1231,10 +1232,13 @@ services.monitoring-platform.enable = true;
 ```
 
 where `monitoring-platform` is however the system already fetches this repo — a `flake = false`
-input, `fetchGit`, a submodule or a path. A flake would add nothing here and would cost something
-real: a second pinned nixpkgs that the target system does not deploy, which is a standing invitation
-to test against the wrong one. That works directly against the property §11.1 exists to establish.
-It also avoids the experimental-features friction noted in §10.3.
+input, `fetchGit`, a submodule or a path. The repo does have a `flake.nix` (§10.3), but its lock
+is the nixpkgs *this repo* tests against, and nothing in the deployment path reads it. A host
+taking the repo as a flake input without `inputs.nixpkgs.follows` would pull that second nixpkgs
+into its own lock. That invites testing against the wrong one, which works directly against the
+property §11.1 exists to establish. So `flake = false` is the recommended way in. The flake's
+`nixosModules` and `lib.checksFor` point at the same files for a host that prefers a flake input
+anyway.
 
 The module provides `enable`, `package`, `user`, `group`, `socketPath`, `databasePath`,
 `maxBodyBytes`, `maxDecompressedBytes` and `logLevel`, creates the system user and group, and
@@ -1460,38 +1464,46 @@ in the build.
 
 ### 10.3 Nix build
 
-No flake (§9.3). The layout follows the `nix-utils` convention in `sashee/dotfiles`: a thin
-entrypoint that is the *only* place a channel is fetched, with all logic in files that take `pkgs`
-explicitly and have no defaults, so a caller who forgets an argument gets an eval error rather than a
-silent channel fetch.
+A flake whose only input is nixpkgs, and which is the only place nixpkgs is fetched. All logic
+lives in plain files that take `pkgs` explicitly and have no defaults, so the same files serve the
+flake and a host that consumes them with its own nixpkgs (§9.3, §11.1). A caller who forgets an
+argument gets an eval error rather than a silent channel fetch.
 
 ```
+flake.nix              the nixpkgs input; packages, checks, lib.checksFor, nixosModules,
+                       overlays.default, devShells
+flake.lock             this repo's test pin, bumped nightly by CI (§10.4)
 nix/
-  pkgs.nix           the ONLY fetchTarball; shared by default.nix, the Makefile and CI lint
-  default.nix        convenience entrypoint; `nix-build nix`
-  package.nix        { lib, rustPlatform, stdenv }: buildRustPackage
-  module.nix         the NixOS module (§9.2, §9.3)
-  checks.nix         every check, built with the given pkgs (§11.1)
+  package.nix          { lib, rustPlatform, stdenv }: buildRustPackage
+  module.nix           the NixOS module (§9.2, §9.3)
+  collector-module.nix the collector's NixOS module
+  checks.nix           every check, built with the given pkgs (§11.1)
+  lint.nix             clippy, a check of this repo's only
   tests/
-    lib.nix          the VM tests on a minimal machine; takes only pkgs (§11.1)
-    cases/*.nix      one file per case
-Makefile             the entry points CI uses
+    lib.nix            the VM tests on a minimal machine; takes only pkgs (§11.1)
+    cases/*.nix        one file per case
+Makefile               local entry points
 ```
+
+`checks.<system>` is `lib.checksFor pkgs` — `nix/checks.nix`: `package`, `browser-passkeys` and
+`vm-<name>` per VM test — plus `clippy` on x86_64. Lint stays out of `checksFor`: it judges the
+source, which is the same whichever nixpkgs builds it, and a toolchain bump that adds a lint is no
+reason to fail a host's update. The VM and browser tests are wired up for x86_64-linux and
+aarch64-linux.
 
 ```sh
-make all                         # lint, build, then every VM test one at a time
-make build                       # package only (its doCheck runs the Rust suite)
-make run-tests                   # every VM test, one nix process each
-nix-build nix -A tests.vm-platform  # one test directly
+make checks                                  # every check for this system, one nix process each
+make build                                   # package only (its doCheck runs the Rust suite)
+make check-vm-platform                       # one check
+nix build -L .#checks.x86_64-linux.vm-restart  # the same, directly
 ```
 
-Building the bare top level (`nix-build nix`) requires every VM test to pass: `default.nix`
-interpolates each test derivation's store path in a `postBuild`, which registers it as a build input.
-That is convenient locally but **wrong for CI**: it makes one nix process evaluate every NixOS machine
-at once, and each such eval costs 1–2 GiB that the Boehm-GC evaluator never returns to the OS. A
-combined eval has OOMed CI runners in sibling repos. `make run-tests` therefore lists the test names
-cheaply (`attrNames` forces no derivations) and then evaluates and runs each in its own short-lived
-process, so memory stays bounded by one eval plus one VM however many tests are added.
+**Not `nix flake check` for the whole set.** It evaluates every check in one nix process, and each
+NixOS machine eval costs 1–2 GiB that the Boehm-GC evaluator never returns to the OS. A combined
+eval has OOMed CI runners in sibling repos. `make checks` therefore lists the names cheaply
+(`attrNames` forces no derivations) and then evaluates and builds each in its own short-lived
+process, so memory stays bounded by one eval plus one VM however many tests are added. CI goes one
+step further and gives each check its own runner (§10.4).
 
 What makes the build unproblematic:
 
@@ -1502,30 +1514,51 @@ What makes the build unproblematic:
   spawn the binary and bind sockets — they need no network and no `/dev/kvm`, only `TMPDIR`.
 - `src` is filtered to the Rust sources and manifests, so editing `SPEC.md` or the nix files does not
   invalidate the build.
-- Because there is no flake, none of this needs the `nix-command` or `flakes` experimental features —
-  worth noting since this machine's `/etc/nix/nix.conf` does not enable them.
+- A flake only sees the files git tracks: a new `nix/tests/cases/*.nix` is invisible to
+  `nix build .#…` until it is `git add`ed.
 
 ### 10.4 CI
 
-`.github/workflows/ci.yml`, following the `sashee/dotfiles` layout: two jobs, both preceded by a
-disk-reclaim step and 8 GiB of swap, both calling the Makefile.
+The layout of `sashee/iroh-pipe`: three workflows and one composite action.
 
-| Job | Runner | Runs |
-|---|---|---|
-| `build` | `ubuntu-latest` | `make ci-lint`, `make build`, `make run-tests` |
-| `build-arm` | `ubuntu-24.04-arm` | `make build`, `make run-tests` |
+| File | Does |
+|---|---|
+| `.github/actions/nix` | disk reclaim, Nix with flakes and `/dev/kvm` where the runner has one, 8 GiB swap. Every leg uses it |
+| `.github/workflows/checks.yml` | reusable. A `discover` job lists the flake's `checks` for x86_64-linux and aarch64-linux, then one matrix leg per check and system, each on a native runner of its own |
+| `.github/workflows/ci.yml` | on push and pull request: `checks.yml`, then automerge |
+| `.github/workflows/update-flake.yml` | nightly: bump nixpkgs, run `checks.yml` on the candidate, commit it to the default branch if every check passed |
 
 Notes on the choices:
 
+- **The list of checks comes from the flake**, never from a workflow: a check added to
+  `nix/checks.nix` runs in CI with no workflow change, and an empty list fails rather than
+  reporting green.
+- **One runner per check.** A failure points at one check, the VM tests do not compete for CPU
+  (their timing windows assume an otherwise idle machine), and memory stays bounded by one
+  evaluation. The price is that every leg builds the package, and so runs the Rust suite, itself:
+  runners share no store. In exchange the wall clock is set by the slowest single aarch64 VM test
+  rather than by all of them in a row, which is what made the previous two-job layout take an hour.
 - **The arm runner is real aarch64 hardware**, so the Rust build there is native and only the NixOS
   VMs are emulated. Those run under TCG because the free arm64 runner has no `/dev/kvm` — which is
   exactly why `nix/tests/lib.nix` drops the `kvm` requirement rather than merely tolerating it.
-  This job is the only thing in the repo that says anything about the architecture the rpi5 runs.
-- **Lint runs only on x86**, since clippy findings are architecture independent.
-- **`make ci-lint` pins the lint toolchain to `nix/pkgs.nix`**, the same one the package is built with.
-  `nix-shell -p clippy` would take the *installer's* channel, so a nixpkgs bump there could introduce
-  a new lint and turn CI red with nothing in this repo having changed. Bumping `nix/pkgs.nix` can still
-  do that, but then it is a reviewed change.
+  aarch64 legs get one retry, because emulation can lose a timing race the same test wins with KVM;
+  a pass on the second attempt is reported as a `FLAKY` warning. x86 legs get none.
+- **clippy runs only on x86**, since its findings are architecture independent. It builds with the
+  flake's own toolchain (`nix/lint.nix`), so a new lint can only arrive with a nixpkgs bump, and
+  that is gated like any other change.
+- **Nightly nixpkgs update.** `update-flake.yml` moves `nixpkgs` to the newest stable NixOS release
+  once it is tagged (`.github/scripts/nixpkgs-release.sh`), otherwise to the latest commit of the
+  release it already tracks. It runs every check on that candidate and pushes it to the default
+  branch only if all pass: a non-force push from the tested commit, so a branch that moved
+  meanwhile rejects it. A failing candidate stalls the updates until someone fixes it; the red run
+  is the notice. This repo therefore tracks the newest release while a host may still deploy the
+  previous one. That host's run of `nix/checks.nix` with its own `pkgs` is what covers the release
+  it deploys (§11.1), and the MSRV (§9.3) makes an older `rustc` fail clearly rather than obscurely.
+- **Automerge.** A non-draft pull request opened by the owner from a branch of this repo is merged
+  (rebase) once every check passes. It is DIY rather than GitHub's native auto-merge because the
+  default branch has no protection, which the nightly update needs in order to push with the plain
+  `GITHUB_TOKEN`. The merge step re-reads the pull request live and only merges the head and base
+  CI actually ran against.
 - Actions are pinned by commit SHA with the version in a trailing comment.
 - **No formatting check.** The code is not `rustfmt`-clean (137 sites with defaults, 41 even with
   `use_small_heuristics = "Max"`), so adding one requires a one-time reformat first — a deliberate
@@ -1775,8 +1808,8 @@ The explorer (§14.9):
   passkey is refused at another of the site's addresses; a signed response cannot be replayed; a removed passkey
   no longer signs in and says so; the login page offers the button on a loopback name and a `localhost` link on
   `127.0.0.1`, the sign-in token form being there either way; the route is origin-checked.
-- **Passkeys in a real browser** (§14.10; `nix-build nix -A tests.browser-passkeys`, built by `make run-tests`
-  with the VM tests on both architectures, and not part of the package's checkPhase, which the host runs).
+- **Passkeys in a real browser** (§14.10; the `browser-passkeys` check in `nix/checks.nix`, run with
+  the VM tests on both architectures, and not part of the package's checkPhase, which the host runs).
   The pages' scripts in headless Chromium, with Chromium's own WebAuthn behind a virtual authenticator, against
   the release package behind socat as the tunnel shim: a passkey added through the account page's button is
   listed and bound to the page's host; the same device again is refused by the browser and the page says why;

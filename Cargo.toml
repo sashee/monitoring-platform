@@ -31,8 +31,9 @@ version = "0.1.0"
 edition = "2024"
 # The consuming NixOS system builds this with its OWN rustPlatform (see SPEC.md §9.3), so an
 # older host toolchain must fail with a clear message here rather than somewhere deep in a
-# dependency. 1.95 is the *verified* floor: it is what nixos-26.05 ships and what
-# `nix-build nix -A package` passes against. Edition 2024's own floor is 1.85, but nothing
+# dependency. 1.95 is the *verified* floor: it is what nixos-26.05 ships, and the `package`
+# check (nix/checks.nix) passes with that nixpkgs — in this repo's CI while the flake is on
+# 26.05, and in a host's run of the checks after that. Edition 2024's own floor is 1.85, but nothing
 # below 1.95 has been tested, so claiming it would be unfounded. Lowering this means
 # actually building with the lower toolchain first.
 rust-version = "1.95"

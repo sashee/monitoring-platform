@@ -6,7 +6,7 @@ checked is everything a person's browser does: the page's script reads the optio
 RP ID from the host, treats `*.localhost` as a secure context and honours `excludeCredentials`, and the
 script posts its answer back to the release binary.
 
-    nix-build nix -A tests.browser-passkeys     # also built by `make run-tests`
+The `browser-passkeys` check in nix/checks.nix.
 
 Reached the way a person reaches it: the binary listens on a unix socket and socat forwards a loopback TCP port
 to it, as the tunnel shim does (SPEC §14.5). Chromium resolves `*.localhost` to loopback by itself, so each

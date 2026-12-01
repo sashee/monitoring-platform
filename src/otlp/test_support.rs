@@ -163,7 +163,7 @@ mod tests {
         }
     }
 
-    /// `--device-id` is what lets the foreign-producer case impersonate a second writer.
+    /// `--device-id` is a flag of `mp-make-sample`, so it has to actually take effect.
     #[test]
     fn the_device_id_is_overridable() {
         let (ms, _) = to_measurements(&sample_request("other-device", T), P);

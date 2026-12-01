@@ -1,39 +1,23 @@
-# Generic NixOS-VM test harness for the monitoring platform.
+# The NixOS VM tests for the monitoring platform: the receiver and the collector on a
+# minimal machine of this repo's own, built from the given package set.
 #
-# The machine under test is an INPUT — this file knows nothing about how the
-# machine is assembled. That is the whole point: the hardening in module.nix
-# (RestrictAddressFamilies, SystemCallFilter, ProtectSystem=strict) can only be
-# validated against the systemd the target actually runs, because sandbox semantics
-# are version-dependent. A VM built from this repo's own pinned channel would
-# validate them against a systemd nobody deploys (SPEC.md §11.1).
-#
-# An external repo tests the service against its OWN configuration by importing
-# this file with its real host module:
-#
-#   import "${monitoring-platform}/nix/tests/lib.nix" {
-#     inherit pkgs;
-#     machineModules = [ self.nixosModules.common-desktop ];
-#   }
+#   import ./lib.nix { inherit pkgs; }
 #   # => { platform = <shared VM>; <isolated-case> = <own VM>; ... }
 #
-# Because that machine is the consumer's real one, it usually runs a PRODUCER of its
-# own — the point of the receiver is that something writes to it. Those rows arrive on
-# the same socket, into the same table, at times this file does not control. So every
-# assertion here is scoped to the batches the harness itself posted, keyed on the
+# `pkgs` is the only input, and it is what makes these tests mean something for a host
+# that builds the service with its own nixpkgs: the hardening in module.nix
+# (RestrictAddressFamilies, SystemCallFilter, ProtectSystem=strict) is only validated
+# against the systemd the VM runs, and sandbox semantics are version-dependent. So a host
+# runs these with ITS package set, through ../checks.nix (SPEC.md §11.1). The machine,
+# on the other hand, is deliberately generic: how the service fits a host's real
+# configuration is that host repository's to test, on top of its own image.
+#
+# Every assertion is scoped to the batches the harness itself posted, keyed on the
 # resource attribute mp-make-sample stamps (SAMPLE_DEVICE_ID below); `row_count` and
 # `sample_rows` are the only sanctioned ways to count, and a case must not reach past
-# them to a bare `select count(*)`.
-#
-# This is not hypothetical. sashee/nixos-test runs the suite against a Raspberry Pi 5
-# config whose systemMetrics timer posts host metrics every 15 minutes; unscoped, its
-# aarch64 crash-recovery job failed with "read API returned 12 of 6 rows" when a host
-# batch landed in the 375 ms between the sqlite count and the read-API call. x86 only
-# escaped because the case finishes before the timer's first fire. See
-# ./cases/foreign-producer.nix, which pins the property directly.
-#
-# The clock-correcting collector is included by default and needs nothing from the caller: this
-# file imports ../collector-module.nix into the machine itself. Pass `collector = false` to leave
-# it out entirely.
+# them to a bare `select count(*)`. The machine has a writer of its own besides the
+# harness — the collector's §9 health event, which collector-clock turns on — and the
+# lightweight cases share one VM, so an unscoped count is a count of other cases' rows.
 #
 # Two execution models (a case picks one):
 #   - lightweight (default): a subtest on ONE shared VM, booted once.
@@ -45,32 +29,27 @@
 # is small, and a VM with no time source never gets there — so the harness supplies a
 # real NTP server rather than switching the gate off, which would leave the production
 # configuration untested in precisely the tests meant to validate it.
-{
-  pkgs,
-  machineModules,
-  # The client group. A member can reach the socket; a non-member must not.
-  clientUser ? "mp-client",
-  # Applied to the helper node too, so the two cannot drift.
-  stateVersion ? pkgs.lib.trivial.release,
-  # Also exercise the clock-correcting collector (nix/collector-module.nix).
-  #
-  # ON by default, and the harness imports the module itself rather than requiring the caller to.
-  # Both halves matter: a consumer whose machineModules mention only the receiver would otherwise
-  # get an attrset with no collector cases in it and nothing to say so, and this file's whole point
-  # is that the consumer's run — against its real host config — is the authoritative one
-  # (SPEC.md §11.1). Coverage that only exists in this repo is coverage in the wrong place.
-  #
-  # Importing the same store path twice is harmless: NixOS deduplicates `imports` by path, so a
-  # consumer that already imports the module is unaffected. `collector = false` opts out
-  # completely — the module is not imported, so the option does not exist and nothing is added.
-  collector ? true,
-}:
+{ pkgs }:
 let
   lib = pkgs.lib;
   mkCert = import ./test-cert.nix { inherit pkgs; };
 
-  # Only ever added to the module list when `collector` is set, alongside the module that declares
-  # the options it sets — so with the flag off, neither exists.
+  # The client group. A member can reach the socket; a non-member must not.
+  clientUser = "mp-client";
+
+  # Applied to the helper node too, so the two cannot drift.
+  stateVersion = lib.trivial.release;
+
+  # The machine under test: the two modules and a state version. Everything the cases need
+  # beyond that (client users, curl, sqlite, a time source) is layered on below.
+  baseMachine = {
+    imports = [
+      ../module.nix
+      ../collector-module.nix
+    ];
+    system.stateVersion = stateVersion;
+  };
+
   collectorClients =
     { config, ... }:
     {
@@ -143,18 +122,6 @@ let
 
   ntpServer = "ntp-server";
 
-  # Daemons that disable systemd-timesyncd themselves. Naming them is the whole point of
-  # the list: if the machine already runs one, timesyncd must be left ALONE. Writing
-  # `mkForce true` next to their `mkForce false` is not a merge, it is an evaluation
-  # error — which is what a machine running ntpd or openntpd used to hit here.
-  ntpDaemons = [
-    "chrony"
-    "ntp"
-    "openntpd"
-    "ntpd-rs"
-  ];
-  daemonsOn = machine: lib.filter (d: machine.services.${d}.enable) ntpDaemons;
-
   # The server names a chrony machine dials. Read off `services.chrony.servers` rather than
   # guessed, so the certificate's SANs, the /etc/hosts override and the helper's addresses
   # are all derived from the same value chronyd itself uses and cannot drift from one another.
@@ -201,22 +168,22 @@ let
 
   # Gives the machine under test a time source without touching how it keeps time.
   #
-  # For chrony the configuration is left completely unmodified — the real server names,
-  # over NTS-KE, validating a real certificate. Only two things are injected: the names
-  # resolve to the helper node, and the helper's CA is trusted. That way the production
-  # config is what runs, rather than a local-NTP substitute nobody deploys.
+  # The base machine runs no NTP daemon, and gets timesyncd. A case that enables chrony —
+  # the fleet's shape, with or without NTS — keeps its configuration completely unmodified:
+  # its server names, over NTS-KE, validating a real certificate. Only two things are
+  # injected: the names resolve to the helper node, and the helper's CA is trusted. That way
+  # the production config is what runs, rather than a local-NTP substitute nobody deploys.
   timeClient =
     { config, nodes, ... }:
     let
-      running = daemonsOn config;
-      unwirable = lib.subtractLists [ "chrony" ] running;
       ntsNames = ntsNamesOf config;
     in
     {
-      # No daemon of its own — the case for this repo's synthetic machine. qemu-vm.nix
-      # disables timesyncd on every test node at normal priority, so restoring it needs
-      # mkForce rather than a plain `true`.
-      services.timesyncd = lib.mkIf (running == [ ]) {
+      # No daemon of its own. qemu-vm.nix disables timesyncd on every test node at normal
+      # priority, so restoring it needs mkForce rather than a plain `true`. Conditional,
+      # because chrony disables timesyncd itself with mkForce, and two mkForce definitions
+      # that disagree are an evaluation error, not a merge.
+      services.timesyncd = lib.mkIf (!config.services.chrony.enable) {
         enable = lib.mkForce true;
         servers = lib.mkForce [ ntpServer ];
         # The nixos pool is unreachable from a test net; without this the client would keep
@@ -239,7 +206,7 @@ let
         '';
       };
 
-      # Resolution, not configuration: chronyd still dials exactly what the host config
+      # Resolution, not configuration: chronyd still dials exactly what the case's config
       # told it to. One name per address, never several on one — see aliasAddressesFor.
       networking.hosts = lib.mkIf config.services.chrony.enable (
         lib.listToAttrs (
@@ -249,21 +216,7 @@ let
         )
       );
 
-      # A list, so this adds to whatever CAs the consumer already injects.
       security.pki.certificateFiles = lib.mkIf (ntsNames != [ ]) [ (ntsCertFor config).caFile ];
-
-      assertions = [
-        {
-          assertion = unwirable == [ ];
-          message =
-            "monitoring-platform test harness: the machine under test runs "
-            + "${lib.concatStringsSep ", " unwirable}, which this harness cannot point at its "
-            + "test NTP server — so the §9.4 clock gate would never open and every case would "
-            + "fail on a five-minute timeout. Only chrony (with or without NTS) and "
-            + "systemd-timesyncd are wired up. Extend ntpDaemons handling in "
-            + "nix/tests/lib.nix, or disable services.monitoring-platform.clockGate for tests.";
-        }
-      ];
     };
 
   # The helper node, built to match whatever the machine expects to talk to: a plain NTP
@@ -389,34 +342,25 @@ let
               raise Exception(f"create-api-key did not print a token: {token!r}")
           API_KEY = token
 
-          # Hand it to the collector, if this machine has one — `collector = false` builds a machine
-          # with no such unit. Asked of systemd at runtime rather than templated in from Nix, for the
-          # same reason time_sync_unit() below is: a testScript is a static string with no access to
-          # the evaluated configuration. (Splitting this across two Nix string literals instead would
-          # dedent it out of the function, since each `''''''` strips its own indentation.)
-          loaded = machine.succeed(
-              "systemctl show mp-collector.service -p LoadState --value"
-          ).strip()
-          if loaded == "loaded":
-              # Whether it had synchronized *before* the restart, because a restart resets that: the
-              # flag is per-process and has to be re-earned by a few consecutive good clock polls. A
-              # case asserting on the clock straight after this would otherwise race those polls.
-              # Cases whose clock is deliberately bad never had it set and must not wait for
-              # something that is not going to happen — hence asking rather than assuming.
-              was_synchronized = collector_health()["clock"]["ever_synchronized"]
+          # Hand it to the collector. Whether it had synchronized *before* the restart, because a
+          # restart resets that: the flag is per-process and has to be re-earned by a few consecutive
+          # good clock polls. A case asserting on the clock straight after this would otherwise race
+          # those polls. Cases whose clock is deliberately bad never had it set and must not wait for
+          # something that is not going to happen — hence asking rather than assuming.
+          was_synchronized = collector_health()["clock"]["ever_synchronized"]
 
-              # 0400 and root-owned, and writable regardless because root overrides the mode. The
-              # collector never opens this path itself — systemd copies it into the unit's own
-              # credentials directory, which is what the collector reads.
-              machine.succeed(f"printf %s {shlex.quote(token)} > {API_KEY_FILE}")
-              machine.succeed("systemctl restart mp-collector.service")
-              machine.wait_for_unit("mp-collector.service")
+          # 0400 and root-owned, and writable regardless because root overrides the mode. The
+          # collector never opens this path itself — systemd copies it into the unit's own
+          # credentials directory, which is what the collector reads.
+          machine.succeed(f"printf %s {shlex.quote(token)} > {API_KEY_FILE}")
+          machine.succeed("systemctl restart mp-collector.service")
+          machine.wait_for_unit("mp-collector.service")
 
-              if was_synchronized:
-                  retry(
-                      lambda _: collector_health()["clock"]["ever_synchronized"],
-                      timeout_seconds=120,
-                  )
+          if was_synchronized:
+              retry(
+                  lambda _: collector_health()["clock"]["ever_synchronized"],
+                  timeout_seconds=120,
+              )
 
       def curl_raw(args, user=CLIENT, succeed=True):
           # No --fail-with-body: for probes that inspect the status themselves via -w.
@@ -447,23 +391,15 @@ let
               f"--data-binary @{local_file} http://localhost/v1/logs"
           )
 
-      def row_count(device_id=SAMPLE_DEVICE_ID):
+      def row_count():
           # Read-only, via a separate connection, so this is independent of the API.
           #
-          # Scoped to one writer by default, because the machine under test may be
-          # running a producer of its own (see the header). device_id=None counts every
-          # row regardless of origin — only foreign-producer.nix has a use for that.
+          # Scoped to the harness's own rows, because it is not the only writer (see the header).
           #
           # Quoting matters more than it looks: a wrong JSON path makes json_extract
           # return NULL rather than raise, so a typo here reads as "zero rows" instead
           # of as an error. shlex.quote rather than hand-nested quotes for that reason.
-          if device_id is None:
-              sql = f"select count(*) from {MEASUREMENTS};"
-          else:
-              sql = (
-                  f"select count(*) from {MEASUREMENTS} where "
-                  f"json_extract(s.attributes, '$.\"{SAMPLE_ATTR}\"') = '{device_id}';"
-              )
+          sql = f"select count(*) from {MEASUREMENTS} where {sample_scope()};"
           out = machine.succeed(
               "sqlite3 " + shlex.quote(f"file:{DB}?mode=ro") + " " + shlex.quote(sql)
           )
@@ -479,11 +415,11 @@ let
               q += f"&{extra}"
           return get_json(f"/v1/measurements?{q}")["measurements"]
 
-      def sample_scope(device_id=SAMPLE_DEVICE_ID):
+      def sample_scope():
           # The SQL predicate row_count scopes on, for the collector cases that need a
           # `where` of their own and would otherwise reach past the helpers to a bare
           # count (see the header). Returns a bare condition, to be `and`-ed in.
-          return f"""json_extract(s.attributes, '$.\"{SAMPLE_ATTR}\"') = '{device_id}'"""
+          return f"""json_extract(s.attributes, '$.\"{SAMPLE_ATTR}\"') = '{SAMPLE_DEVICE_ID}'"""
 
       def collector_health():
           # The collector answers JSON on its own socket: clock state, epoch count, buffer depth.
@@ -492,7 +428,7 @@ let
           )
           return json.loads(out)
 
-      def post_through_collector(user=CLIENT, succeed=True, device_id=SAMPLE_DEVICE_ID):
+      def post_through_collector(user=CLIENT, succeed=True):
           # ONE process both stamps and sends, which is the whole point. Frame resolution bounds
           # an event by [sender_started, received], so a batch written to a file and posted later
           # by curl is correctly classified `passthrough` — curl started after those timestamps
@@ -500,7 +436,7 @@ let
           #
           # The collector corrects the batch in place (correct.rs) rather than rebuilding it, so
           # device.id survives the hop and these rows stay scoped like every other.
-          cmd = _as_user(user, f"mp-make-sample --device-id {device_id} --post {COLLECTOR}")
+          cmd = _as_user(user, f"mp-make-sample --device-id {SAMPLE_DEVICE_ID} --post {COLLECTOR}")
           return (machine.succeed if succeed else machine.fail)(cmd)
 
       def clock_attributes(kind):
@@ -508,7 +444,7 @@ let
           # out of SQLite rather than through the read API, so this is independent of both.
           #
           # Scoped like row_count: `limit 1` over an unscoped table hands back whichever writer
-          # was most recent, so a foreign producer would not just add noise here — it would make
+          # was most recent, so another writer would not just add noise here — it would make
           # every assertion below read the wrong row.
           sql = (
               f"select s.attributes from {MEASUREMENTS} where s.type = '{kind}' "
@@ -598,11 +534,10 @@ let
           # The status line of a `curl -i` response, as an int.
           return int(response.splitlines()[0].split()[1])
 
-      def sample_batch(dest="/tmp/sample-logs.pb", device_id=SAMPLE_DEVICE_ID):
+      def sample_batch(dest="/tmp/sample-logs.pb"):
           # Generated by a binary from the package under test, so the payload is built
           # by the same code the service parses — no hand-encoded protobuf in the test.
-          # device_id is what lets a case impersonate a second, foreign writer.
-          machine.succeed(f"mp-make-sample --device-id {device_id} {dest}")
+          machine.succeed(f"mp-make-sample --device-id {SAMPLE_DEVICE_ID} {dest}")
           return dest
 
       # The gate's own check, run out of band with a one-shot budget so it answers
@@ -612,11 +547,10 @@ let
       CLOCK_OK = "monitoring-platform wait-for-clock --max-polls 1 --consecutive 1"
 
       def time_sync_unit():
-          # Which client keeps the machine's time is the MACHINE's property, not the
-          # harness's: timeClient in ../lib.nix only enables timesyncd when the machine
-          # brings no daemon of its own, so a consumer's real host module usually means
-          # chrony instead. Asked of systemd at runtime because a case's testScript is a
-          # static string with no access to the evaluated machine configuration.
+          # Which client keeps the machine's time depends on the case: timeClient above
+          # enables timesyncd only when the case brings no chrony of its own. Asked of
+          # systemd at runtime because a case's testScript is a static string with no
+          # access to the evaluated machine configuration.
           for unit in ["chronyd.service", "systemd-timesyncd.service"]:
               state = machine.succeed(f"systemctl show {unit} -p LoadState --value").strip()
               if state == "loaded":
@@ -641,21 +575,17 @@ let
       ntpNodeModules ? [ ],
       waitForService ? true,
     }:
-    pkgs.testers.runNixOSTest {
+    dropKvm (pkgs.testers.runNixOSTest {
       inherit name;
-      # Don't pin nixpkgs.* read-only on the nodes, so a consumer's machineModules
-      # may set nixpkgs.config / overlays without a types.unique collision.
-      node.pkgsReadOnly = false;
       nodes = {
         machine = {
-          imports =
-            machineModules
-            ++ [ testClients timeClient ]
-            # The module first, then the configuration that uses it. A relative path out of this
-            # file resolves against the store copy, the same way ./ntp-node.nix and
-            # ./test-cert.nix already do, so the caller supplies nothing.
-            ++ lib.optionals collector [ ../collector-module.nix collectorClients ]
-            ++ extraModules;
+          imports = [
+            baseMachine
+            testClients
+            timeClient
+            collectorClients
+          ]
+          ++ extraModules;
         };
         # Layered onto, never replaced: a case that needs the time source to behave
         # differently (clock-gate holds chronyd down) still gets the same node otherwise.
@@ -664,12 +594,21 @@ let
         };
       };
       testScript = preamble { inherit waitForService; } + testScript;
-    };
+    });
+
+  # NixOS VM tests require the `kvm` system feature by default; the free aarch64 CI runner
+  # has no /dev/kvm. Drop the *requirement* so tests schedule on a KVM-less builder — QEMU's
+  # accel=kvm:tcg still uses KVM where present (x86) and falls back to TCG where absent.
+  dropKvm =
+    t:
+    t.overrideTestDerivation (old: {
+      requiredSystemFeatures = builtins.filter (f: f != "kvm") old.requiredSystemFeatures;
+    });
 
   # Each case is
   #   { testScript; isolate ? false; machineModules ? []; ntpNodeModules ? [];
   #     waitForService ? true; }
-  # and is independent of how the machine under test was built. `ntpNodeModules` and
+  # where `machineModules` are layered onto the base machine. They, `ntpNodeModules` and
   # `waitForService` only apply to isolated cases — a lightweight case shares one VM with
   # the others, so it can neither reconfigure the time source nor skip the readiness wait.
   cases = {
@@ -681,13 +620,10 @@ let
     restart = import ./cases/restart.nix { inherit pkgs; };
     ordering = import ./cases/ordering.nix { inherit pkgs; };
     crash-recovery = import ./cases/crash-recovery.nix { inherit pkgs; };
-    foreign-producer = import ./cases/foreign-producer.nix { inherit pkgs; };
     clock-gate = import ./cases/clock-gate.nix { inherit pkgs; };
     clock-gate-nts = import ./cases/clock-gate-nts.nix { inherit pkgs; };
     clock-gate-minsources = import ./cases/clock-gate-minsources.nix { inherit pkgs; };
     migration-timeout = import ./cases/migration-timeout.nix { inherit pkgs; };
-  }
-  // lib.optionalAttrs collector {
     collector = import ./cases/collector.nix { inherit pkgs; };
     collector-clock = import ./cases/collector-clock.nix { inherit pkgs; };
     collector-step = import ./cases/collector-step.nix { inherit pkgs; };

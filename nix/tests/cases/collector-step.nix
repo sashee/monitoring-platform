@@ -56,7 +56,7 @@
         # which would also hide a genuinely broken query.
         #
         # Scoped on the harness's device.id too: the cutoff comparison is about WHERE in time
-        # a row landed, which says nothing about who wrote it, so a foreign producer's rows
+        # a row landed, which says nothing about who wrote it, so another writer's rows
         # would be counted as this case's evidence either side of the line.
         sql = (
             f"select count(*) from {MEASUREMENTS} where s.type = '{kind}' "

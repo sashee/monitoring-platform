@@ -1,10 +1,7 @@
 # The gate opens for a machine that keeps time the way the real fleet does: chrony with
 # NTS against a fixed list of server names.
 #
-# This is the shape ../lib.nix exists to support, and without a case for it here the NTS
-# wiring would be dead code in this repo's CI — exercised only when an external repo
-# imports the harness with its real host module, which is exactly where a failure is
-# most expensive to diagnose.
+# Without a case for it, the harness's NTS wiring in ../lib.nix would be dead code.
 #
 # Nothing about the machine's chrony configuration is modified. The harness resolves those
 # server names to the helper node and trusts the CA behind its certificate, so what runs
@@ -17,25 +14,19 @@
   isolate = true;
 
   machineModules = [
-    (
-      { lib, ... }:
-      {
-        # Deliberately names that cannot resolve anywhere else: if the /etc/hosts override
-        # ever stops being applied, this fails as "never synchronized" rather than quietly
-        # reaching the real internet and passing for the wrong reason.
-        services.chrony = {
-          enable = true;
-          enableNTS = true;
-          # mkForce because `servers` is a list and therefore MERGES: against a consumer's
-          # real host module this case would otherwise test that machine's own servers plus
-          # these two, i.e. not the two-server shape it describes and asserts on below.
-          servers = lib.mkForce [
-            "time1.example.test"
-            "time2.example.test"
-          ];
-        };
-      }
-    )
+    {
+      # Deliberately names that cannot resolve anywhere else: if the /etc/hosts override
+      # ever stops being applied, this fails as "never synchronized" rather than quietly
+      # reaching the real internet and passing for the wrong reason.
+      services.chrony = {
+        enable = true;
+        enableNTS = true;
+        servers = [
+          "time1.example.test"
+          "time2.example.test"
+        ];
+      };
+    }
   ];
 
   testScript = ''

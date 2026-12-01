@@ -72,7 +72,7 @@ jobs:
     # aarch64, on the GitHub-hosted arm64 runner (free for public repos). The Rust
     # build here is NATIVE — the runner is real aarch64 hardware, so only the NixOS
     # VM tests are emulated. Those run under TCG because the free arm64 runner has
-    # no /dev/kvm, which is why nix/tests/default.nix drops the `kvm` requirement.
+    # no /dev/kvm, which is why nix/tests/lib.nix drops the `kvm` requirement.
     #
     # This is the only job that says anything about the architecture the rpi5 host
     # actually runs.

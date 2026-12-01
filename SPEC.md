@@ -1471,9 +1471,9 @@ nix/
   default.nix        convenience entrypoint; `nix-build nix`
   package.nix        { lib, rustPlatform, stdenv }: buildRustPackage
   module.nix         the NixOS module (§9.2, §9.3)
+  checks.nix         every check, built with the given pkgs (§11.1)
   tests/
-    default.nix      repo-specific: a minimal machine, then calls ./lib.nix
-    lib.nix          generic harness: takes pkgs + machineModules (§11.1)
+    lib.nix          the VM tests on a minimal machine; takes only pkgs (§11.1)
     cases/*.nix      one file per case
 Makefile             the entry points CI uses
 ```
@@ -1482,7 +1482,7 @@ Makefile             the entry points CI uses
 make all                         # lint, build, then every VM test one at a time
 make build                       # package only (its doCheck runs the Rust suite)
 make run-tests                   # every VM test, one nix process each
-nix-build nix -A tests.platform  # one test directly
+nix-build nix -A tests.vm-platform  # one test directly
 ```
 
 Building the bare top level (`nix-build nix`) requires every VM test to pass: `default.nix`
@@ -1519,7 +1519,7 @@ Notes on the choices:
 
 - **The arm runner is real aarch64 hardware**, so the Rust build there is native and only the NixOS
   VMs are emulated. Those run under TCG because the free arm64 runner has no `/dev/kvm` — which is
-  exactly why `nix/tests/default.nix` drops the `kvm` requirement rather than merely tolerating it.
+  exactly why `nix/tests/lib.nix` drops the `kvm` requirement rather than merely tolerating it.
   This job is the only thing in the repo that says anything about the architecture the rpi5 runs.
 - **Lint runs only on x86**, since clippy findings are architecture independent.
 - **`make ci-lint` pins the lint toolchain to `nix/pkgs.nix`**, the same one the package is built with.
@@ -1853,68 +1853,62 @@ curl --unix-socket /tmp/mp.sock 'http://localhost/v1/measurements?type=gps&limit
 sqlite3 /tmp/mp.db 'select id, type, event_time, attributes from measurement;'
 ```
 
-### 11.1 VM test wiring: injected `pkgs`, real host module
+### 11.1 VM test wiring: injected `pkgs`, generic machine
 
-VM tests follow the `nix-utils/tests` pattern from `sashee/dotfiles`: the harness is a **function
-taking `pkgs` and the machine under test**, so the consuming system supplies both. The split is:
+The VM tests are a **function of `pkgs` alone**. They boot a minimal machine of this repo's own,
+with the two modules and nothing else, so what they test is the service rather than any
+particular host. The split:
 
-- `nix/tests/lib.nix` — the generic harness. Knows nothing about how the machine was assembled. It
-  layers on what the cases need (a client user in the service group, one outside it, `curl`, `sqlite`,
-  the package) and runs the cases via `pkgs.testers.runNixOSTest`.
-- `nix/tests/default.nix` — this repo's assembly: a minimal machine that just imports the module,
-  then calls `lib.nix`. Also applies `dropKvm` so tests schedule on KVM-less builders.
+- `nix/checks.nix` — every check, built with the given package set: `package` (whose `doCheck`
+  runs the Rust suite), `browser-passkeys`, and the VM tests as `vm-<name>`. Who calls it, and
+  with which `pkgs`, is below.
+- `nix/tests/lib.nix` — the harness. Builds the base machine, layers on what the cases need (a
+  client user in the service group, one outside it, `curl`, `sqlite`, the package, the
+  collector's API key) and runs the cases via `pkgs.testers.runNixOSTest`. It also drops the
+  `kvm` requirement, so the tests schedule on KVM-less builders.
 - `nix/tests/ntp-node.nix` — the time source every test network needs, so the §9.4 clock gate is
   satisfied the way a real host satisfies it. See below.
 - `nix/tests/test-cert.nix` — mints a throwaway CA + leaf for a set of SANs, used to impersonate
-  the fleet's NTS servers. A copy of the equivalent helper in the consuming repo rather than a
-  shared input, since this repo takes none.
-- `nix/tests/eval-checks.nix` — does the harness *evaluate* against a real host config? No VM.
+  the fleet's NTS servers. A copy of the equivalent helper in `nixos-test` rather than a shared
+  input, since nixpkgs is this repo's only input.
 - `nix/tests/cases/*.nix` — one file per case, `{ pkgs }: { testScript; isolate ? false;
-  machineModules ? []; ntpNodeModules ? []; waitForService ? true; }`, independent of the
-  machine. `ntpNodeModules` layers onto the time-source node and `waitForService` opts out of
-  the harness's readiness wait; both apply only to isolated cases. `ntpNodeModules` exists for
-  `clock-gate`, `waitForService` for it and `clock-gate-minsources` (both below).
+  machineModules ? []; ntpNodeModules ? []; waitForService ? true; }`. `machineModules` layers
+  onto the base machine, `ntpNodeModules` onto the time-source node, and `waitForService` opts
+  out of the harness's readiness wait; all three apply only to isolated cases. `ntpNodeModules`
+  exists for `clock-gate`, `waitForService` for it and `clock-gate-minsources` (both below).
 
-A target system tests the service against its **own** configuration by importing the harness directly:
+**A host runs the same checks with its own `pkgs`:**
 
 ```nix
-import "${monitoring-platform}/nix/tests/lib.nix" {
-  inherit pkgs;
-  machineModules = [ self.nixosModules.common-desktop ];  # the real host config
-}
-# => { platform = <shared VM>; restart = <own VM>; ... }
+import "${monitoring-platform}/nix/checks.nix" { pkgs = <the host's package set>; }
+# => { package = …; browser-passkeys = …; vm-platform = …; vm-restart = …; … }
 ```
 
-**The clock-correcting collector is included by default and needs nothing from the caller**:
-`lib.nix` imports `nix/collector-module.nix` into the machine itself, so a consumer picks up the
-collector cases on its next update with no change on its side. `collector = false` leaves it out
-entirely — the module is not imported, so its options do not exist either. A consumer that already
-imports the module is unaffected: NixOS keys modules by path and deduplicates, which
-`nix/tests/eval-checks.nix` covers with a `collector-preimported` shape.
+That run decides whether the service works with what the host deploys (see *Why `pkgs` is
+injected* below). This repo's own run, with its locked nixpkgs, is the one that gates a change
+here.
 
-This defaulted-on rather than opt-in for a reason worth stating, since the opposite was tried
-first: an opt-in flag means a consumer that does not know about it gets less coverage than this
-repo does, silently — and the consumer's run is the authoritative one.
+How the service fits a host's **real configuration** is deliberately not tested here: its other
+services, its users, its producers, its credential provisioning. The host repository adds
+whatever tests it needs for that on top of its own image. An earlier version of the harness took
+the host's machine as an input instead. Every case then had to reason about configurations this
+repo cannot see: foreign NTP daemons, foreign producers, the module imported twice. The harness
+ended up mostly about other repositories, and it still could not test the host's own
+integration, because only the host knows what that is.
 
-**Every assertion is scoped to the harness's own rows.** The machine under test is a consumer's
-real one, so it normally runs a producer of its own writing to the same receiver over the same
-socket, at times the harness does not control. `mp-make-sample` stamps
+**Every assertion is scoped to the harness's own rows.** `mp-make-sample` stamps
 `resource.attributes.device.id = dev-7`; `row_count` and `sample_rows` filter on it, and a case
-must not reach past them to a bare `select count(*)`. The collector cases hold to the same rule —
-the collector corrects a batch in place rather than rebuilding it, so `device.id` survives the
-extra hop. The one exemption is `mp.collector.health`, which the collector synthesizes itself and
-so carries no `device.id`; its type is already the narrower filter.
-`nix/tests/cases/foreign-producer.nix` pins the property by posting a second batch as
-`--device-id other-device` and asserting the scoped counts do not move.
+must not reach past them to a bare `select count(*)`. The harness is not the only writer: the
+collector's §9 health event is a measurement too (off by default, on in `collector-clock`), and
+the lightweight cases share one VM. The collector cases hold to the same rule. The collector
+corrects a batch in place rather than rebuilding it, so `device.id` survives the extra hop. The
+one exemption is `mp.collector.health`, which the collector synthesizes itself and so carries no
+`device.id`; its type is already the narrower filter.
 
 Each entry is a two-node network: the machine under test plus the time source described below.
 
-`nix-build nix -A tests.platform` in this repo is the weaker run, against a synthetic machine and
-whatever channel `nix/default.nix` pins. The authoritative run is the consumer's.
-
-Lightweight cases run as subtests on one shared VM booted once; a case marking `isolate = true` gets
-its own VM, for cases that must stop and start the unit. `node.pkgsReadOnly = false` is set so a
-consumer's `machineModules` may set `nixpkgs.config` or overlays without a `types.unique` collision.
+Lightweight cases run as subtests on one shared VM booted once. A case marking `isolate = true`
+gets its own VM, for cases that must stop and start the unit or change the machine.
 
 **Every test network has a real time source.** A VM with no NTP server sits at the kernel's 16 s
 unsynchronized `maxerror` ceiling forever, so the §9.4 gate would refuse to start the service in
@@ -1922,32 +1916,24 @@ every case. The harness does not switch the gate off to work around that — tha
 production configuration unexercised in exactly the tests meant to validate it. Instead
 `nix/tests/ntp-node.nix` adds a second node running chrony as an island (`local stratum 10`,
 `allow all`, no upstream). Every case therefore boots through the real gate, and `wait_for_unit`
-waits it out. That node does **not** import `machineModules`: it is a helper, not a thing under
-test, and importing the consumer's host config would double the closure and drag in whatever
-else that config enables.
+waits it out.
 
-**The machine's own timekeeping is impersonated, not overridden.** How the machine is pointed at
-that node is read off the machine rather than imposed on it, because `lib.nix` is imported by
-other repos with their *real* host config:
+**The machine's timekeeping is impersonated, not overridden.** How the machine is pointed at that
+node is read off the machine rather than imposed on it, so a case that runs chrony runs it with
+exactly the configuration it declares:
 
-- **No daemon** (this repo's synthetic machine) — `timesyncd` is forced on and aimed at the node.
-- **chrony** — its configuration is left completely alone. Only two things are injected:
-  `/etc/hosts` entries resolving `services.chrony.servers` to the helper — **one address per
-  name**, with the helper carrying an alias per name on its vlan interface — and, for an NTS
-  client, the helper's CA in `security.pki.certificateFiles`. The helper then serves **real NTS**
-  (`ntsservercert`/`ntsserverkey` from `nix/tests/test-cert.nix`, NTS-KE on 4460), with SANs read
-  from that same server list so they cannot drift. The production config runs unmodified and
-  performs a genuine NTS-KE handshake — pointing it at a plain local NTP server instead would
-  test a configuration nobody deploys.
-- **ntpd / openntpd / ntpd-rs** — an assertion naming the daemon. These cannot be aimed at the
-  helper, and the alternative is a five-minute gate timeout with no explanation.
-
-The distinction matters more than it looks: writing `services.timesyncd.enable = mkForce true`
-next to a daemon that sets `mkForce false` is not a merge but an **evaluation error**, so no VM
-is ever built and no VM test can catch it. `nix/tests/eval-checks.nix` is the guard — it runs the
-harness against each daemon plus chrony+NTS and forces the module system, in seconds and without
-booting anything. `make eval-checks` gives each machine its own nix process, for the same reason
-`run-tests` gives each VM one.
+- **No daemon** (the base machine) — `timesyncd` is forced on and aimed at the node. Only then:
+  chrony disables `timesyncd` with `mkForce`, and two `mkForce` definitions that disagree are an
+  evaluation error, not a merge.
+- **chrony** (`clock-gate-nts`, `clock-gate-minsources`: the fleet's shape) — its configuration
+  is left completely alone. Only two things are injected: `/etc/hosts` entries resolving
+  `services.chrony.servers` to the helper — **one address per name**, with the helper carrying
+  an alias per name on its vlan interface — and, for an NTS client, the helper's CA in
+  `security.pki.certificateFiles`. The helper then serves **real NTS** (`ntsservercert`/
+  `ntsserverkey` from `nix/tests/test-cert.nix`, NTS-KE on 4460), with SANs read from that same
+  server list so they cannot drift. The configuration runs unmodified and performs a genuine
+  NTS-KE handshake. Pointing it at a plain local NTP server instead would test a configuration
+  nobody deploys.
 
 **One address per server name, not one address for all of them.** chrony allocates a source slot
 per `server` line and resolves each slot's name separately; a slot whose name resolves to an
@@ -1976,29 +1962,26 @@ Three isolated cases cover the gate itself:
 - **`clock-gate-minsources`** adds `minsources 2`, the one chrony setting the harness's own
   impersonation can break. It asserts on the source table — `0 sources with unknown address` and
   at least `minsources` online — so a regression to one-address-for-all names fails there,
-  naming the unresolved sources, instead of as an unexplained readiness timeout. Neither
-  `clock-gate-nts` (default `minsources 1`, where one usable source suffices) nor
-  `eval-checks.nix` (evaluation only; this failure is purely at runtime) can catch it.
+  naming the unresolved sources, instead of as an unexplained readiness timeout. `clock-gate-nts`
+  cannot catch it: at its default `minsources 1`, one usable source suffices. No
+  evaluation-time check can either, because the failure is purely at runtime.
 
-**Why this matters more here than for a typical service.** §9.2 leans heavily on systemd sandboxing —
+**Why `pkgs` is injected.** §9.2 leans heavily on systemd sandboxing —
 `RestrictAddressFamilies=AF_UNIX`, `SystemCallFilter=@system-service`, `ProtectSystem=strict` — and
 §11 states that VM tests are the *only* thing that can catch one of those being too strict. That
 claim only holds if the VM runs the systemd the target actually runs, because sandbox semantics are
 version-dependent and a filter that is permissive enough on one systemd can deny a syscall on
-another. A test VM built from this repo's own pinned nixpkgs would validate the hardening against a
-systemd nobody deploys. Injected `pkgs` is what makes the hardening test meaningful rather than
-decorative.
-
-The same argument applies to the socket group check: `Group=` access is only testable where real
-users and groups exist, which is a property of the host configuration, not of a minimal VM that
-enables one service.
+another. systemd comes from nixpkgs, not from the host configuration. So a host running these
+checks with its own package set puts the systemd it deploys under test, along with its `rustc`,
+SQLite and Chromium, on a machine that is otherwise this repo's own. This repo's CI tracks the
+latest NixOS release (§10.4), which a host may not have moved to yet. The host's run is what covers
+the release it actually deploys.
 
 Two further consequences worth stating:
 
-- Because the harness is called with whatever `pkgs` the caller has, the same cases run unchanged
-  against multiple targets (x86 host, Raspberry Pi) exactly as the `doh.nix` / `doh.nix`-for-rpi split
-  does in `nixos-test`. For a platform whose whole purpose is collecting from heterogeneous devices,
-  an aarch64 run is worth having early.
+- Because the checks are built from whatever `pkgs` the caller has, the same set runs unchanged
+  for every system a host deploys (x86, Raspberry Pi). For a platform whose whole purpose is
+  collecting from heterogeneous devices, an aarch64 run is worth having early.
 - It puts an MSRV obligation on this repo (§9.3): the consumer's `rustc` builds the binary, so the
   crate must state its minimum and fail the build clearly when unmet.
 
@@ -2008,7 +1991,7 @@ The cases. Everything below the first two is unreachable from the Rust suite:
 |---|---|
 | `readiness` | `healthz` answers with no retry loop; plus the runtime/state directory modes and that the database is in the StateDirectory |
 | `ingest` | protobuf in → rows in SQLite → JSON out, over the real socket as an unprivileged client; gzip and identity store identical rows; the integer attribute filter |
-| `socket-access` | a member of the service group connects and a non-member is refused *by the filesystem* — needs real users, so it cannot be expressed on a minimal machine |
+| `socket-access` | a member of the service group connects and a non-member is refused *by the filesystem* — needs real users, so it cannot be expressed in the Rust suite |
 | `hardening` | the sandbox options read back from `systemctl show` (catching a silent option rename), then a full ingest cycle with no `seccomp`/`SIGSYS`/`EPERM` in the journal and `NRestarts == 0` |
 | `ordering` (isolated) | a oneshot unit ordered `After=` the service curls the socket **once at boot, with no retry**. This is the only case that distinguishes `Type=notify` from `Type=simple`, and therefore the only one that justifies the `sd-notify` dependency (see below) |
 | `restart` (isolated) | a clean `Result=success` stop, WAL checkpointed to a single file, rows surviving, and migrations being a no-op on the existing database |

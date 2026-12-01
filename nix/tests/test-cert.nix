@@ -1,8 +1,8 @@
 # Mint a self-contained test CA + leaf certificate for a set of SANs, for VM tests
 # that impersonate a TLS service. Each distinct call produces an independent CA;
 # nodes trust it via `security.pki.certificateFiles = [ result.caFile ]`, which is a
-# list — several CAs coexist, so this does not disturb a consumer that already
-# injects its own.
+# list — several CAs coexist, so this does not disturb a machine that already
+# trusts others.
 #
 #   mkCert = import ./test-cert.nix { inherit pkgs; };
 #   certs  = mkCert { name = "mp-nts"; sans = [ "time.example.test" ]; };
@@ -12,9 +12,9 @@
 # `sans` yields the SAME store path. That is what lets ./lib.nix mint the cert
 # independently on the client and the server side and still have them agree.
 #
-# Deliberately a copy of the equivalent helper in sashee/nixos-test rather than a
-# shared input: this repo has no flake and takes no external inputs, so that a
-# consumer's nixpkgs is the only one in the deployment path (SPEC.md §11.1).
+# A copy of the equivalent helper in sashee/nixos-test rather than a shared input:
+# nixpkgs is this repo's only input, and the checks must build from whatever package
+# set they are given (SPEC.md §11.1).
 { pkgs }:
 
 { name, sans }:

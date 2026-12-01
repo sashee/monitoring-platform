@@ -10,10 +10,9 @@
 # just synchronized drives `maxerror` far below it, and it then grows at only 500 µs/s, so a
 # freshly-synced node has hours of headroom and this needs no relaxed threshold to pass.
 #
-# Nothing here is specific to one NTP client. Which one the machine runs depends on the
-# machine under test — timesyncd for this repo's synthetic one, chrony for a consumer's real
-# host module — so the transition is driven through `time_sync_unit()` and observed through
-# the gate's own daemon-agnostic check rather than through timesyncd's marker file.
+# Nothing here is specific to one NTP client: the transition is driven through
+# `time_sync_unit()` and observed through the gate's own daemon-agnostic check rather than
+# through timesyncd's marker file, so the case holds whichever client the machine runs.
 #
 # Isolated because it must watch the unit fail and restart, which would perturb every
 # lightweight case sharing a VM.

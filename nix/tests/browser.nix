@@ -1,10 +1,8 @@
 # Passkeys in a real browser (SPEC §14.10): ./browser/passkeys.py, run against the release package with
 # Chromium's own WebAuthn behind a virtual authenticator.
 #
-#   nix-build nix -A tests.browser-passkeys
-#
-# One of `tests` (../default.nix), so `make run-tests` builds it alongside the VM tests, on both architectures.
-# A plain sandboxed build rather than a NixOS VM: the receiver is a single binary, socat stands in for the
+# `browser-passkeys` in ../checks.nix, so it runs wherever the VM tests do, on both architectures, and with
+# a host's own nixpkgs when the host runs those checks. A plain sandboxed build rather than a NixOS VM: the receiver is a single binary, socat stands in for the
 # tunnel shim, and Chromium runs headless — none of it needs a machine. Not in the package's own checkPhase,
 # which the host runs on every deploy: a browser is no part of installing the receiver.
 { pkgs, package }:

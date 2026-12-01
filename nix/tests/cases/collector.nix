@@ -84,7 +84,7 @@
         before = row_count()
         post_through_collector()
         # Through row_count, so both sides of the comparison are scoped to this harness's
-        # rows. An unscoped count here would be satisfied by a foreign producer's batch and
+        # rows. An unscoped count here would be satisfied by another writer's batch and
         # the assertions below would then read whatever row happened to be newest.
         retry(lambda _: row_count() >= before + 3, timeout_seconds=60)
 

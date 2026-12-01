@@ -10,8 +10,8 @@
 # §9.4 gate never opens, and every case in the suite fails on a timeout.
 #
 # clock-gate-nts does not catch that: it leaves minsources at chrony's default of 1, where
-# one usable source is enough and the bug is invisible. Nor can nix/tests/eval-checks.nix,
-# which only evaluates — the failure is purely at runtime.
+# one usable source is enough and the bug is invisible. Nor can any evaluation-time check:
+# the failure is purely at runtime.
 #
 # So this case asserts on the source table, not just on the gate opening. A regression to
 # one-address-for-all names fails on `chronyc activity` naming the unresolved sources, rather
@@ -31,28 +31,22 @@
   waitForService = false;
 
   machineModules = [
-    (
-      { lib, ... }:
-      {
-        services.chrony = {
-          enable = true;
-          # NTS as well, because that is the combination the fleet runs and the one where a
-          # per-name address is least obviously safe: every name has to validate against the
-          # single certificate the helper serves, whichever address it was reached on.
-          enableNTS = true;
-          # mkForce because `servers` is a list and therefore merges — against a consumer's
-          # real host module these two would otherwise be appended to that machine's own,
-          # and the count this case reasons about would no longer be two.
-          servers = lib.mkForce [
-            "time1.example.test"
-            "time2.example.test"
-          ];
-          # The point of the case. `extraConfig` is lines, so this appends rather than
-          # replaces, which is exactly how a consumer's own module sets it.
-          extraConfig = "minsources 2";
-        };
-      }
-    )
+    {
+      services.chrony = {
+        enable = true;
+        # NTS as well, because that is the combination the fleet runs and the one where a
+        # per-name address is least obviously safe: every name has to validate against the
+        # single certificate the helper serves, whichever address it was reached on.
+        enableNTS = true;
+        servers = [
+          "time1.example.test"
+          "time2.example.test"
+        ];
+        # The point of the case. `extraConfig` is lines, so this appends rather than
+        # replaces, which is exactly how a fleet host's own module sets it.
+        extraConfig = "minsources 2";
+      };
+    }
   ];
 
   testScript = ''

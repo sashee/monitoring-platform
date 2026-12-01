@@ -19,7 +19,7 @@
 {
   hostName ? "ntp-server",
   # Taken as an argument rather than defaulted internally so it cannot drift from the
-  # machine under test's; ./default.nix threads the consumer's through ./lib.nix.
+  # machine under test's; ./lib.nix passes the one it gives that machine.
   stateVersion ? null,
   # null, or { certFile, keyFile } from ./test-cert.nix.
   nts ? null,

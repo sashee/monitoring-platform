@@ -189,22 +189,31 @@ let
         # The nixos pool is unreachable from a test net; without this the client would keep
         # retrying it and take much longer to settle on the one server that does answer.
         fallbackServers = lib.mkForce [ ];
-
-        # Cap the retry backoff. Two VMs booting under aarch64 TCG are slow enough that the
-        # helper's chronyd is not listening until ~2 minutes in (udev alone took 30 s in CI),
-        # so timesyncd's first attempts miss. Its poll interval then doubles from 32 s toward
-        # PollIntervalMaxSec (2048 s by default), which turned one missed attempt into first
-        # contact at t=469 s — past the clock gate's budget, failing the boot and cancelling
-        # every unit that Requires= the service. 16 s is the lowest PollIntervalMinSec systemd
-        # accepts, and the max must exceed the min, so these are the tightest legal values.
-        #
-        # Only needed on this branch: the chrony branch leaves the machine's own configuration
-        # alone, and nixpkgs' `iburst` default already makes chrony retry promptly.
-        extraConfig = ''
-          PollIntervalMinSec=16
-          PollIntervalMaxSec=32
-        '';
       };
+
+      # Cap the retry backoff. Two VMs booting under aarch64 TCG are slow enough that the
+      # helper's chronyd is not listening until ~2 minutes in (udev alone took 30 s in CI),
+      # so timesyncd's first attempts miss. Its poll interval then doubles from 32 s toward
+      # PollIntervalMaxSec (2048 s by default), which turned one missed attempt into first
+      # contact at t=469 s — past the clock gate's budget, failing the boot and cancelling
+      # every unit that Requires= the service. 16 s is the lowest PollIntervalMinSec systemd
+      # accepts, and the max must exceed the min, so these are the tightest legal values.
+      #
+      # A timesyncd.conf.d drop-in rather than a module option, because the suite runs with
+      # any pkgs: nixos-26.11 removed services.timesyncd.extraConfig in favour of
+      # settings.Time, which older releases lack. systemd reads the drop-in under either.
+      #
+      # Only needed on this branch: the chrony branch leaves the machine's own configuration
+      # alone, and nixpkgs' `iburst` default already makes chrony retry promptly.
+      environment.etc."systemd/timesyncd.conf.d/test-poll-interval.conf" =
+        lib.mkIf (!config.services.chrony.enable)
+          {
+            text = ''
+              [Time]
+              PollIntervalMinSec=16
+              PollIntervalMaxSec=32
+            '';
+          };
 
       # Resolution, not configuration: chronyd still dials exactly what the case's config
       # told it to. One name per address, never several on one — see aliasAddressesFor.

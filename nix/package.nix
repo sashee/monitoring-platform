@@ -35,6 +35,12 @@ rustPlatform.buildRustPackage {
   # Committed lock file, so there is no vendor hash to keep in sync.
   cargoLock.lockFile = ../Cargo.lock;
 
+  # Keep rusqlite's `bundled` SQLite. From nixos-26.11 cargoSetupHook exports
+  # LIBSQLITE3_SYS_USE_PKG_CONFIG=1 by default, which makes libsqlite3-sys ignore
+  # `bundled` and link -lsqlite3 instead — a library this derivation doesn't have.
+  # Older releases don't know the attribute and ignore it.
+  dontCargoUseSystemLibs = true;
+
   # Explicit because the workspace has a root package: without --workspace, cargo's
   # default member selection is that package alone, so mp-collector would silently
   # be neither built nor tested and the derivation would still succeed.

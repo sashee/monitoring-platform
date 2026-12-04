@@ -1,7 +1,7 @@
 {
   description = "monitoring-platform: an OTLP/HTTP receiver storing device measurements in SQLite, and a clock-correcting collector";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:

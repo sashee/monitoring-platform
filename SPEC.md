@@ -1519,14 +1519,15 @@ What makes the build unproblematic:
 
 ### 10.4 CI
 
-The layout of `sashee/iroh-pipe`: three workflows and one composite action.
+The layout of `sashee/iroh-pipe`: three workflows and two composite actions.
 
 | File | Does |
 |---|---|
 | `.github/actions/nix` | disk reclaim, Nix with flakes and `/dev/kvm` where the runner has one, 8 GiB swap. Every leg uses it |
+| `.github/actions/candidate` | checks out the nightly update's commit from the git bundle the `lock` job uploaded, and fails unless it is the expected commit |
 | `.github/workflows/checks.yml` | reusable. A `discover` job lists the flake's `checks` for x86_64-linux and aarch64-linux, then one matrix leg per check and system, each on a native runner of its own |
 | `.github/workflows/ci.yml` | on push and pull request: `checks.yml`, then automerge |
-| `.github/workflows/update-flake.yml` | nightly: bump nixpkgs, run `checks.yml` on the candidate, commit it to the default branch if every check passed |
+| `.github/workflows/update-flake.yml` | nightly: bump nixpkgs and commit it, run `checks.yml` on that commit, push exactly that commit to the default branch if every check passed |
 
 Notes on the choices:
 
@@ -1548,8 +1549,10 @@ Notes on the choices:
   that is gated like any other change.
 - **Nightly nixpkgs update.** `update-flake.yml` moves `nixpkgs` to the newest stable NixOS release
   once it is tagged (`.github/scripts/nixpkgs-release.sh`), otherwise to the latest commit of the
-  release it already tracks. It runs every check on that candidate and pushes it to the default
-  branch only if all pass: a non-force push from the tested commit, so a branch that moved
+  release it already tracks. It commits that candidate, runs every check on the commit and pushes
+  it to the default branch only if all pass. The commit reaches the other jobs as a git bundle
+  (`.github/actions/candidate`), so the checks build a clean tree and what lands is the tested
+  commit itself, same id, not a re-created copy. The push is non-force, so a branch that moved
   meanwhile rejects it. A failing candidate stalls the updates until someone fixes it; the red run
   is the notice. This repo therefore tracks the newest release while a host may still deploy the
   previous one. That host's run of `nix/checks.nix` with its own `pkgs` is what covers the release
